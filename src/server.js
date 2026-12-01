@@ -10,6 +10,7 @@ import apiRoutes from './routes/api.js'
 import pageRoutes from './routes/pages.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
+import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -33,6 +34,12 @@ app.use(helmet({
     }
   }
 }))
+// Drop requests whose client already hung up. While the event loop is saturated, the
+// Railway edge gives up after 15-300s, but Node still parsed and fully served every queued
+// request afterwards: on 2026-11-30/12-01 the app logged 200s that the edge recorded as 499,
+// spending the loop on answers nobody would read and so never catching up.
+app.use(dropAbandonedRequests)
+
 app.use(express.static('public'))
 
 // Trust proxy in production (Railway, Fly.io)

@@ -8,96 +8,134 @@ import { bazaarDrift } from '../../aggregators/bazaar-presence.js'
 
 const router = Router()
 
+/**
+ * The DB half of /api/v1/health is ~15 full scans of the services table (365k rows on
+ * 2026-12-01), 4-5s of synchronous better-sqlite3 work per request on the production
+ * volume. Uptime monitors poll this route, and every one of those seconds blocked all
+ * other HTTP on the single Node thread. The counts move slowly, so serve them from a
+ * short-lived cache; the embedding/circuit fields below stay live on every request.
+ * HEALTH_CACHE_TTL_MS=0 disables the cache (the test suite does, so counts reflect inserts).
+ */
+const HEALTH_CACHE_TTL_MS = (() => {
+  const v = parseInt(process.env.HEALTH_CACHE_TTL_MS)
+  return Number.isFinite(v) && v >= 0 ? v : 60_000
+})()
+let healthStatsCache = null // { stats, expiresAt }
+
+export function getHealthStats(database = db, { now = Date.now(), ttlMs = HEALTH_CACHE_TTL_MS } = {}) {
+  if (ttlMs > 0 && healthStatsCache && now < healthStatsCache.expiresAt) return healthStatsCache.stats
+  const stats = computeHealthStats(database)
+  if (ttlMs > 0) healthStatsCache = { stats, expiresAt: now + ttlMs }
+  return stats
+}
+
+export function resetHealthStatsCache() {
+  healthStatsCache = null
+}
+
+function computeHealthStats(db) {
+  const ACTIVE_FILTER = `WHERE ${LISTED}`
+
+  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
+
+  const byProtocol = {}
+  db.prepare(`SELECT protocol, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY protocol`).all()
+    .forEach(r => { byProtocol[r.protocol] = r.c })
+
+  const byHealth = {}
+  db.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
+    .forEach(r => { byHealth[r.health_status] = r.c })
+
+  const bySource = {}
+  db.prepare(`SELECT source, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY source`).all()
+    .forEach(r => { bySource[r.source] = r.c })
+
+  // Distinct services (by hostname) and providers — computed in JS since SQLite
+  // lacks a reliable URL hostname extractor. Hostname = provider key.
+  const allServices = db.prepare(`SELECT url, protocol, is_template, is_demo FROM services ${ACTIVE_FILTER}`).all()
+  const hostnameSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
+  const rawProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
+  const filteredProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
+
+  for (const svc of allServices) {
+    const host = extractHostname(svc.url)
+    hostnameSets.total.add(host)
+    hostnameSets[svc.protocol]?.add(host)
+
+    rawProviders.total.add(host)
+    rawProviders[svc.protocol]?.add(host)
+
+    if (!svc.is_template && !svc.is_demo) {
+      filteredProviders.total.add(host)
+      filteredProviders[svc.protocol]?.add(host)
+    }
+  }
+
+  const excludedTemplates = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_template = 1').get().c
+  const excludedDemos = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_demo = 1').get().c
+  const excludedQuarantined = countQuarantined(db)
+  const drift = bazaarDrift(db)
+
+  const lastBazaarSync = db.prepare(
+    "SELECT MAX(updated_at) as t FROM services WHERE source = 'bazaar'"
+  ).get()?.t || null
+
+  const lastSatringSync = db.prepare(
+    "SELECT MAX(updated_at) as t FROM services WHERE source = 'satring'"
+  ).get()?.t || null
+
+  const lastL402AppsSync = db.prepare(
+    "SELECT MAX(updated_at) as t FROM services WHERE source LIKE '%l402apps%'"
+  ).get()?.t || null
+
+  const lastMppSync = db.prepare(
+    "SELECT MAX(updated_at) as t FROM services WHERE source = 'mpp'"
+  ).get()?.t || null
+
+  const lastHealthCheck = db.prepare(
+    'SELECT MAX(checked_at) as t FROM health_checks'
+  ).get()?.t || null
+
+  const vecStats = getVecIndexStats(db)
+
+  return {
+    total_endpoints: total,
+    distinct_services: hostnameSets.total.size,
+    distinct_providers_raw: rawProviders.total.size,
+    distinct_providers: filteredProviders.total.size,
+    excluded_templates: excludedTemplates,
+    excluded_demos: excludedDemos,
+    excluded_quarantined: excludedQuarantined,
+    excluded_retired: drift.retired,
+    bazaar: { upstream_total: drift.upstream_total, upstream_missing: drift.upstream_missing, last_complete_pass: drift.last_complete_pass, last_complete_pass_at: drift.last_complete_pass_at },
+    by_protocol: Object.fromEntries(
+      Object.entries(byProtocol).map(([proto, endpoints]) => [proto, {
+        endpoints,
+        services: hostnameSets[proto]?.size || 0,
+        providers_raw: rawProviders[proto]?.size || 0,
+        providers: filteredProviders[proto]?.size || 0,
+      }])
+    ),
+    by_health: byHealth,
+    by_source: bySource,
+    last_bazaar_sync: lastBazaarSync,
+    last_satring_sync: lastSatringSync,
+    last_l402apps_sync: lastL402AppsSync,
+    last_mpp_sync: lastMppSync,
+    last_health_check_run: lastHealthCheck,
+    // Index coverage, so a backfill can be confirmed from outside the container.
+    // vec_indexed well below vec_embeddings means semantic search is running blind.
+    vec_available: vecStats.available,
+    vec_embeddings: vecStats.embeddings,
+    vec_indexed: vecStats.indexed,
+  }
+}
+
 router.get('/health', (req, res) => {
   try {
-    const ACTIVE_FILTER = `WHERE ${LISTED}`
-
-    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
-
-    const byProtocol = {}
-    db.prepare(`SELECT protocol, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY protocol`).all()
-      .forEach(r => { byProtocol[r.protocol] = r.c })
-
-    const byHealth = {}
-    db.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
-      .forEach(r => { byHealth[r.health_status] = r.c })
-
-    const bySource = {}
-    db.prepare(`SELECT source, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY source`).all()
-      .forEach(r => { bySource[r.source] = r.c })
-
-    // Distinct services (by hostname) and providers — computed in JS since SQLite
-    // lacks a reliable URL hostname extractor. Hostname = provider key.
-    const allServices = db.prepare(`SELECT url, protocol, is_template, is_demo FROM services ${ACTIVE_FILTER}`).all()
-    const hostnameSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
-    const rawProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
-    const filteredProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
-
-    for (const svc of allServices) {
-      const host = extractHostname(svc.url)
-      hostnameSets.total.add(host)
-      hostnameSets[svc.protocol]?.add(host)
-
-      rawProviders.total.add(host)
-      rawProviders[svc.protocol]?.add(host)
-
-      if (!svc.is_template && !svc.is_demo) {
-        filteredProviders.total.add(host)
-        filteredProviders[svc.protocol]?.add(host)
-      }
-    }
-
-    const excludedTemplates = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_template = 1').get().c
-    const excludedDemos = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_demo = 1').get().c
-    const excludedQuarantined = countQuarantined(db)
-    const drift = bazaarDrift(db)
-
-    const lastBazaarSync = db.prepare(
-      "SELECT MAX(updated_at) as t FROM services WHERE source = 'bazaar'"
-    ).get()?.t || null
-
-    const lastSatringSync = db.prepare(
-      "SELECT MAX(updated_at) as t FROM services WHERE source = 'satring'"
-    ).get()?.t || null
-
-    const lastL402AppsSync = db.prepare(
-      "SELECT MAX(updated_at) as t FROM services WHERE source LIKE '%l402apps%'"
-    ).get()?.t || null
-
-    const lastMppSync = db.prepare(
-      "SELECT MAX(updated_at) as t FROM services WHERE source = 'mpp'"
-    ).get()?.t || null
-
-    const lastHealthCheck = db.prepare(
-      'SELECT MAX(checked_at) as t FROM health_checks'
-    ).get()?.t || null
-
     res.json({
       status: 'ok',
-      total_endpoints: total,
-      distinct_services: hostnameSets.total.size,
-      distinct_providers_raw: rawProviders.total.size,
-      distinct_providers: filteredProviders.total.size,
-      excluded_templates: excludedTemplates,
-      excluded_demos: excludedDemos,
-      excluded_quarantined: excludedQuarantined,
-      excluded_retired: drift.retired,
-      bazaar: { upstream_total: drift.upstream_total, upstream_missing: drift.upstream_missing, last_complete_pass: drift.last_complete_pass, last_complete_pass_at: drift.last_complete_pass_at },
-      by_protocol: Object.fromEntries(
-        Object.entries(byProtocol).map(([proto, endpoints]) => [proto, {
-          endpoints,
-          services: hostnameSets[proto]?.size || 0,
-          providers_raw: rawProviders[proto]?.size || 0,
-          providers: filteredProviders[proto]?.size || 0,
-        }])
-      ),
-      by_health: byHealth,
-      by_source: bySource,
-      last_bazaar_sync: lastBazaarSync,
-      last_satring_sync: lastSatringSync,
-      last_l402apps_sync: lastL402AppsSync,
-      last_mpp_sync: lastMppSync,
-      last_health_check_run: lastHealthCheck,
+      ...getHealthStats(),
       embedding_queue_depth: getQueueDepth(),
       ...(() => {
         const cs = getCircuitState()
@@ -108,17 +146,9 @@ router.get('/health', (req, res) => {
           embedding_half_open_trial: cs.halfOpenTrialInFlight,
         }
       })(),
-      // Index coverage, so a backfill can be confirmed from outside the container.
-      // vec_indexed well below vec_embeddings means semantic search is running blind.
       ...(() => {
-        const vs = getVecIndexStats()
         const qc = getQueryEmbeddingCacheStats()
-        return {
-          vec_available: vs.available,
-          vec_embeddings: vs.embeddings,
-          vec_indexed: vs.indexed,
-          query_embedding_cache: { size: qc.size, hits: qc.hits, misses: qc.misses },
-        }
+        return { query_embedding_cache: { size: qc.size, hits: qc.hits, misses: qc.misses } }
       })(),
     })
   } catch (err) {
