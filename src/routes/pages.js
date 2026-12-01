@@ -20,6 +20,7 @@ import { statsPage } from '../views/stats.js'
 import { statsSimplePage } from '../views/stats-simple.js'
 import { getScoreboardData, getLatencyData, getCategoryGapData } from '../services/daily-snapshot.js'
 import { LISTED, NOT_QUARANTINED, isHostQuarantined } from '../services/visibility.js'
+import { createStatsCache, ttlFromEnv } from '../services/stats-cache.js'
 
 const router = Router()
 
@@ -114,11 +115,12 @@ router.get('/SKILL.md', (req, res) => {
 
 // llms.txt — machine-readable project summary for AI agents
 router.get('/llms.txt', (req, res) => {
-  const ACTIVE_FILTER = LISTED
-  const totalEndpoints = db.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER}`).get().c
-  const l402Count = db.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = 'L402'`).get().c
-  const x402Count = db.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = 'x402'`).get().c
-  const mppCount = db.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = 'MPP'`).get().c
+  // Same counts as the homepage, from its background cache (four full scans per request before).
+  const s = homepageCache.get()?.value?.stats
+  const indexing = s
+    ? `${s.totalIndexed} endpoints (${s.l402.endpoints} L402, ${s.x402.endpoints} x402, ${s.mpp.endpoints} MPP)`
+    : 'endpoint counts are being computed, retry in a minute'
+  if (!s) res.set('Cache-Control', 'no-store')
 
   res.set('Content-Type', 'text/plain; charset=utf-8')
   res.send(`# 402 Index
@@ -126,7 +128,7 @@ router.get('/llms.txt', (req, res) => {
 > Protocol-agnostic directory of paid APIs (L402 + x402 + MPP) for AI agents.
 
 Live at: https://402index.io
-Currently indexing: ${totalEndpoints} endpoints (${l402Count} L402, ${x402Count} x402, ${mppCount} MPP)
+Currently indexing: ${indexing}
 
 ## API
 
@@ -165,54 +167,83 @@ Setup: See mcp-server/ directory or npm install @402index/mcp-server
 })
 
 // Homepage: ecosystem overview (formerly /demo)
-router.get('/', (req, res) => {
+//
+// The stats are ~17 whole-table statements over the services table (365k rows, ~4-5s on the
+// production volume). On 2026-12-01 running them per request held the event loop 84% of the
+// time, so they are computed in the background (src/services/stats-cache.js) and every
+// request reads the cached result. HOMEPAGE_STATS_TTL_MS sets the refresh interval (default
+// 10 min; 0 = compute per request, as the test suite does). The same cache serves llms.txt,
+// /stats and /opportunities.
+export const HOMEPAGE_STATS_TTL_MS = ttlFromEnv(process.env.HOMEPAGE_STATS_TTL_MS, 10 * 60_000)
+
+// Rowids per statement in the chunked provider scan: bounds each statement's run time.
+const SCAN_CHUNK_ROWS = 20_000
+
+/**
+ * Homepage stats + probe sample. A generator: it yields between statements so a background
+ * refresh gives HTTP a turn after each one (run it with runStepsSync/runStepsAsync).
+ */
+export function* computeHomepageStats(database = db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
   const ACTIVE_FILTER = `WHERE ${LISTED}`
 
   // Gather stats
-  const totalIndexed = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
+  const totalIndexed = database.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
+  yield
 
-  const verifiedCount = db.prepare(
+  const verifiedCount = database.prepare(
     `SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND ((protocol = 'x402' AND x402_payment_valid = 1) OR (protocol = 'L402' AND health_status = 'healthy') OR (protocol = 'MPP' AND health_status = 'healthy'))`
   ).get().c
+  yield
 
-  const healthRows = db.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
+  const healthRows = database.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
   const healthMap = { healthy: 0, degraded: 0, down: 0, unknown: 0 }
   for (const row of healthRows) {
     healthMap[row.health_status] = row.c
   }
+  yield
 
-  // Distinct providers (excluding templates/demos)
-  const allUrls = db.prepare(`SELECT url, protocol, is_template, is_demo, x402_payment_valid, health_status FROM services ${ACTIVE_FILTER}`).all()
+  // Distinct providers (excluding templates/demos). Scanned in rowid ranges, one statement per
+  // range, instead of one .all() over every listed row.
   const providerSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const allProviderSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
-  for (const svc of allUrls) {
-    if (svc.is_template || svc.is_demo) continue
-    let host
-    try { host = new URL(svc.url).hostname } catch { continue }
-    allProviderSets.total.add(host)
-    allProviderSets[svc.protocol]?.add(host)
-    // Verified providers: L402 healthy, x402 payment_valid=1, MPP healthy
-    if ((svc.protocol === 'L402' && svc.health_status === 'healthy') ||
-        (svc.protocol === 'x402' && svc.x402_payment_valid === 1) ||
-        (svc.protocol === 'MPP' && svc.health_status === 'healthy')) {
-      providerSets.total.add(host)
-      providerSets[svc.protocol]?.add(host)
+  const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  const chunk = database.prepare(
+    `SELECT url, protocol, is_template, is_demo, x402_payment_valid, health_status FROM services NOT INDEXED
+     WHERE rowid > ? AND rowid <= ? AND ${LISTED}`
+  )
+  for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += chunkRows) {
+    for (const svc of chunk.all(from, from + chunkRows)) {
+      if (svc.is_template || svc.is_demo) continue
+      let host
+      try { host = new URL(svc.url).hostname } catch { continue }
+      allProviderSets.total.add(host)
+      allProviderSets[svc.protocol]?.add(host)
+      // Verified providers: L402 healthy, x402 payment_valid=1, MPP healthy
+      if ((svc.protocol === 'L402' && svc.health_status === 'healthy') ||
+          (svc.protocol === 'x402' && svc.x402_payment_valid === 1) ||
+          (svc.protocol === 'MPP' && svc.health_status === 'healthy')) {
+        providerSets.total.add(host)
+        providerSets[svc.protocol]?.add(host)
+      }
     }
+    yield
   }
 
   // Protocol breakdowns
-  const l402Total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'L402'`).get().c
-  const l402Healthy = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'L402' AND health_status = 'healthy'`).get().c
-  const x402Total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'x402'`).get().c
-  const x402Verified = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'x402' AND x402_payment_valid = 1`).get().c
-  const x402Healthy = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'x402' AND health_status = 'healthy'`).get().c
-  const mppTotal = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'MPP'`).get().c
-  const mppHealthy = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'MPP' AND health_status = 'healthy'`).get().c
+  const count = (where) => database.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND ${where}`).get().c
+  const l402Total = count("protocol = 'L402'"); yield
+  const l402Healthy = count("protocol = 'L402' AND health_status = 'healthy'"); yield
+  const x402Total = count("protocol = 'x402'"); yield
+  const x402Verified = count("protocol = 'x402' AND x402_payment_valid = 1"); yield
+  const x402Healthy = count("protocol = 'x402' AND health_status = 'healthy'"); yield
+  const mppTotal = count("protocol = 'MPP'"); yield
+  const mppHealthy = count("protocol = 'MPP' AND health_status = 'healthy'"); yield
   const mppVerified = mppHealthy
-  const mppGatewayTotal = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'MPP' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')`).get().c
-  const mppGatewayHealthy = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND protocol = 'MPP' AND health_status = 'healthy' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')`).get().c
+  const mppGatewayTotal = count("protocol = 'MPP' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')"); yield
+  const mppGatewayHealthy = count("protocol = 'MPP' AND health_status = 'healthy' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')"); yield
 
-  const lastHealthCheck = db.prepare('SELECT MAX(checked_at) as t FROM health_checks').get()?.t || null
+  const lastHealthCheck = database.prepare('SELECT MAX(checked_at) as t FROM health_checks').get()?.t || null
+  yield
 
   const stats = {
     totalIndexed,
@@ -225,6 +256,67 @@ router.get('/', (req, res) => {
     x402: { endpoints: x402Total, verified: x402Verified, healthy: x402Healthy, providers: providerSets.x402.size, allProviders: allProviderSets.x402.size },
     mpp: { endpoints: mppTotal, verified: mppVerified, healthy: mppHealthy, providers: providerSets.MPP.size, allProviders: allProviderSets.MPP.size, gatewayEndpoints: mppGatewayTotal, gatewayVerified: mppGatewayHealthy },
   }
+
+  // Probe sample for flow visualization
+  const probeSample = buildProbeSample(database, 'L402')
+
+  return { stats, probeSample }
+}
+
+export const homepageCache = createStatsCache({
+  name: 'homepage',
+  compute: (database) => computeHomepageStats(database),
+  ttlMs: HOMEPAGE_STATS_TTL_MS,
+  initialDelayMs: 5_000,
+})
+
+// /stats: latency histogram + category gap map (two full scans).
+export const statsPageCache = createStatsCache({
+  name: 'stats-page',
+  compute: function* (database = db) {
+    const latency = getLatencyData(database)
+    yield
+    const categoryGap = getCategoryGapData(database)
+    return { latency, categoryGap }
+  },
+  ttlMs: HOMEPAGE_STATS_TTL_MS,
+})
+
+// /opportunities and /api/v1/opportunities. findOpportunities takes only three distinct shapes:
+// no protocol, 'L402', and anything else (treated as x402).
+export const opportunitiesKey = (protocol) => (!protocol ? 'all' : protocol === 'L402' ? 'L402' : 'x402')
+export const opportunitiesCache = createStatsCache({
+  name: 'opportunities',
+  compute: function* (database = db) {
+    const all = findOpportunities(database, {})
+    yield
+    const L402 = findOpportunities(database, { protocol: 'L402' })
+    yield
+    const x402 = findOpportunities(database, { protocol: 'x402' })
+    return { all, L402, x402 }
+  },
+  ttlMs: HOMEPAGE_STATS_TTL_MS,
+})
+
+/** Cached opportunities for a protocol filter, or null before the first refresh. */
+export function getCachedOpportunities(protocol) {
+  if (opportunitiesCache.ttlMs === 0) return findOpportunities(db, { protocol })
+  return opportunitiesCache.get()?.value?.[opportunitiesKey(protocol)] ?? null
+}
+
+/** Shown (503, Retry-After) by cached pages until their first background refresh lands. */
+function statsLoadingPage(res, title) {
+  res.status(503)
+  res.set('Retry-After', '30')
+  res.set('Cache-Control', 'no-store')
+  res.send(layout(title, '<div class="container"><h1>' + title + '</h1><p>Stats are loading. Refresh in a minute.</p></div>'))
+}
+
+router.get('/', (req, res) => {
+  const cached = homepageCache.get()
+  const stats = cached?.value?.stats ?? null
+  // Before the first background refresh: render with placeholders, and keep caches from holding it.
+  if (!stats) res.set('Cache-Control', 'no-store')
 
   // Featured endpoints for Agent Discovery default view
   const FEATURED_IDS = [
@@ -251,8 +343,8 @@ router.get('/', (req, res) => {
   const idOrder = new Map(FEATURED_IDS.map((id, i) => [id, i]))
   featuredServices.sort((a, b) => (idOrder.get(a.id) ?? 999) - (idOrder.get(b.id) ?? 999))
 
-  // Probe sample for flow visualization
-  const probeSample = buildProbeSample(db, 'L402')
+  // Probe sample for flow visualization (computed with the stats; static example until then)
+  const probeSample = cached?.value?.probeSample ?? buildStaticProbeSample('L402')
 
   res.send(demoPage({ stats, probeSample, featuredServices, meta: {
     canonical: '/',
@@ -271,9 +363,9 @@ router.get('/', (req, res) => {
 
 // Stats page (simplified — latency table + gap map only)
 router.get('/stats', (req, res) => {
-  const latency = getLatencyData(db)
-  const categoryGap = getCategoryGapData(db)
-  res.send(statsSimplePage({ latency, categoryGap }))
+  const cached = statsPageCache.get()?.value
+  if (!cached) return statsLoadingPage(res, 'Stats')
+  res.send(statsSimplePage({ latency: cached.latency, categoryGap: cached.categoryGap }))
 })
 
 // Stats dev page (full scoreboard + latency + gap map — hidden, not in nav)
@@ -366,7 +458,8 @@ router.get('/admin', (req, res) => {
 
 // Opportunities page
 router.get('/opportunities', (req, res) => {
-  const opportunities = findOpportunities(db, { protocol: req.query.protocol })
+  const opportunities = getCachedOpportunities(req.query.protocol)
+  if (!opportunities) return statsLoadingPage(res, 'Opportunities')
   res.send(opportunitiesPage({ opportunities, protocol: req.query.protocol }))
 })
 

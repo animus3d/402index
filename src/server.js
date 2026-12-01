@@ -12,6 +12,7 @@ import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
 import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
+import { startStatsCaches } from './services/stats-cache.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -137,6 +138,9 @@ if (isDirectRun) {
       console.log('[server] DIGEST_API_KEY not set — /api/v1/digest endpoint disabled')
     }
     startScheduler()
+    // Homepage, /stats, /opportunities, categories and /api/v1/health stats: computed in the
+    // background from a few seconds after listen, never in the request path.
+    startStatsCaches()
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))

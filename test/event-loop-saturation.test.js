@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
 import { classifyServices, computeClassification } from '../src/services/classify.js'
 import { scheduleDerivedRefresh, resetDerivedRefresh } from '../src/scheduler.js'
-import { getHealthStats, resetHealthStatsCache } from '../src/routes/api/health.js'
+import { getHealthStats, resetHealthStatsCache, healthStatsCache } from '../src/routes/api/health.js'
 import { dropAbandonedRequests } from '../src/middleware/drop-abandoned.js'
 import appDb from '../src/db.js'
 
@@ -89,21 +89,30 @@ describe('scheduleDerivedRefresh coalesces post-poll refreshes', () => {
   })
 })
 
-describe('getHealthStats caches the DB half of /api/v1/health', () => {
+describe('getHealthStats serves the DB half of /api/v1/health from a background cache', () => {
   beforeEach(() => resetHealthStatsCache())
 
   const add = (id) => appDb.prepare(
     "INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, hostname, registered_at) VALUES (?, ?, ?, 'x402', 'bazaar', 'active', ?, datetime('now'))"
   ).run(id, id, `https://${id}.example.test/x`, `${id}.example.test`)
 
-  it('serves the same counts inside the TTL and recomputes after it', () => {
+  it('never computes in the request path: placeholder until a refresh, then the refreshed counts', async () => {
     add('cache-a')
-    const first = getHealthStats(appDb, { now: 0, ttlMs: 1000 })
+    const pending = getHealthStats(appDb, { ttlMs: 1000 })
+    assert.equal(pending.total_endpoints, null)
+    assert.equal(pending.stats_computed_at, null)
+
+    await healthStatsCache.refresh(appDb)
+    const first = getHealthStats(appDb, { ttlMs: 1000 })
+    assert.ok(first.total_endpoints >= 1)
+    assert.ok(first.stats_computed_at)
+
     add('cache-b')
-    const inside = getHealthStats(appDb, { now: 999, ttlMs: 1000 })
-    assert.equal(inside, first, 'cached object reused')
-    const after = getHealthStats(appDb, { now: 1000, ttlMs: 1000 })
-    assert.equal(after.total_endpoints, first.total_endpoints + 1)
+    const stale = getHealthStats(appDb, { ttlMs: 1000 })
+    assert.equal(stale.total_endpoints, first.total_endpoints, 'reads do not recompute')
+
+    await healthStatsCache.refresh(appDb)
+    assert.equal(getHealthStats(appDb, { ttlMs: 1000 }).total_endpoints, first.total_endpoints + 1)
   })
 
   it('ttlMs=0 always recomputes', () => {

@@ -17,7 +17,12 @@ const TIMEOUT_MS = 5000
 // (~10 s of timeouts) no longer stalls nine live ones; per-host politeness (waitForHost) is
 // unchanged. Each sweep stops starting checks after its budget so it fits the hourly interval;
 // whatever it did not reach is first in line next time (orderForSweep).
-const CONCURRENCY = parseInt(process.env.HEALTH_SWEEP_CONCURRENCY) || 32
+//
+// Concurrency default 32 -> 8 (2026-12-01): each completed check runs ~5-6 synchronous SQL
+// statements on the main thread, and 32 workers turned that into a steady queue of DB work
+// (the sweep's SQL time doubled from 48s to 97s over the run, worst single stall 15.3s) that
+// starved HTTP. HEALTH_SWEEP_CONCURRENCY still overrides it.
+export const CONCURRENCY = parseInt(process.env.HEALTH_SWEEP_CONCURRENCY) || 8
 const SWEEP_BUDGET_MS = parseInt(process.env.HEALTH_SWEEP_BUDGET_MS) || 50 * 60 * 1000
 const HEALTH_CHECK_RETENTION_DAYS = 3
 
@@ -436,46 +441,18 @@ async function checkFacilitatorReachable(url) {
   return reachable
 }
 
-/** Persist health check result and update service record. */
-function persistHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible }) {
+/**
+ * Persist health check result and update service record.
+ *
+ * The status read, the health_checks insert and the services update run in one transaction:
+ * one commit (one journal write + fsync on the slow volume, ~39 ms each) per result instead of
+ * one per write. A failure rolls back both writes, so a check row is never stored without the
+ * services update that goes with it.
+ */
+export function persistHealthResult(serviceId, fields) {
+  const { checkStatus, healthStatus, httpStatus } = fields
   try {
-    // Read current status before update (for event emission)
-    const oldStatus = db.prepare('SELECT health_status FROM services WHERE id = ?').get(serviceId)?.health_status
-
-    insertHealthCheck().run({
-      service_id: serviceId,
-      status: checkStatus,
-      response_time_ms: responseTimeMs,
-      http_status: httpStatus,
-      error_message: errorMessage || (httpStatus >= 500 ? `HTTP ${httpStatus}` : null),
-    })
-
-    const newP50 = errorMessage ? (historicalP50 || null) : (calculateP50(serviceId) ?? responseTimeMs)
-    const uptime = calculateUptime(serviceId)
-
-    const reliability = computeReliabilityScore({
-      uptime_30d: uptime,
-      latency_p50_ms: newP50,
-      consecutive_failures: consecutiveFailures,
-      registered_at: registeredAt,
-    })
-
-    updateService().run({
-      id: serviceId,
-      health_status: healthStatus,
-      latency_p50_ms: newP50,
-      consecutive_failures: consecutiveFailures,
-      consecutive_latency_spikes: consecutiveLatencySpikes ?? 0,
-      uptime_30d: uptime,
-      reliability_score: reliability,
-      x402_payment_valid: x402PaymentValid ?? null,
-      x402_facilitator_reachable: x402FacilitatorReachable ?? null,
-      x402_asset_known: x402AssetKnown ?? null,
-      l402_compliant: l402Compliant ?? null,
-      l402_degrade_reason: l402DegradeReason ?? null,
-      l402_format: l402Format ?? null,
-      lnget_compatible: lngetCompatible ?? null,
-    })
+    const oldStatus = writeHealthResultTx()(serviceId, fields)
 
     // Emit events on health status change (fire-and-forget)
     if (oldStatus && oldStatus !== healthStatus) {
@@ -498,6 +475,52 @@ function persistHealthResult(serviceId, { checkStatus, healthStatus, httpStatus,
     console.error(`[health] could not store check for ${serviceId}: status=${checkStatus} http=${httpStatus ?? 'none'}: ${err.message}`)
     throw err
   }
+}
+
+let writeHealthResultTxFn = null
+const writeHealthResultTx = () => (writeHealthResultTxFn ??= db.transaction(writeHealthResult))
+
+/** The synchronous DB half of persistHealthResult. Returns the health_status before the update. */
+function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible }) {
+  // Read current status before update (for event emission)
+  const oldStatus = db.prepare('SELECT health_status FROM services WHERE id = ?').get(serviceId)?.health_status
+
+  insertHealthCheck().run({
+    service_id: serviceId,
+    status: checkStatus,
+    response_time_ms: responseTimeMs,
+    http_status: httpStatus,
+    error_message: errorMessage || (httpStatus >= 500 ? `HTTP ${httpStatus}` : null),
+  })
+
+  const newP50 = errorMessage ? (historicalP50 || null) : (calculateP50(serviceId) ?? responseTimeMs)
+  const uptime = calculateUptime(serviceId)
+
+  const reliability = computeReliabilityScore({
+    uptime_30d: uptime,
+    latency_p50_ms: newP50,
+    consecutive_failures: consecutiveFailures,
+    registered_at: registeredAt,
+  })
+
+  updateService().run({
+    id: serviceId,
+    health_status: healthStatus,
+    latency_p50_ms: newP50,
+    consecutive_failures: consecutiveFailures,
+    consecutive_latency_spikes: consecutiveLatencySpikes ?? 0,
+    uptime_30d: uptime,
+    reliability_score: reliability,
+    x402_payment_valid: x402PaymentValid ?? null,
+    x402_facilitator_reachable: x402FacilitatorReachable ?? null,
+    x402_asset_known: x402AssetKnown ?? null,
+    l402_compliant: l402Compliant ?? null,
+    l402_degrade_reason: l402DegradeReason ?? null,
+    l402_format: l402Format ?? null,
+    lnget_compatible: lngetCompatible ?? null,
+  })
+
+  return oldStatus
 }
 
 /**

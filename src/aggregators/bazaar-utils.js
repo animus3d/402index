@@ -2,8 +2,12 @@ import { randomUUID } from 'crypto'
 import { normalizeUrl } from '../services/url-normalize.js'
 
 /**
- * @param {string} network - Bazaar network name (e.g. 'base', 'ethereum')
- * @returns {string} CAIP-2 chain ID or original value if unmapped
+ * Friendly network name for a Bazaar network id. x402 v1 items name the network ('base');
+ * v2 items, which CDP's /discovery/resources serves, use CAIP-2 ids ('eip155:8453'). The
+ * CAIP-2 ids used to pass through unchanged, so every poll stored 'eip155:8453' and every boot
+ * rewrote ~196k rows to 'Base' (the payment backfill in src/db.js, 350s on 2026-12-01).
+ * @param {string} network - Bazaar network name or CAIP-2 chain id (e.g. 'base', 'eip155:8453')
+ * @returns {string} Friendly network name, or the original value if unmapped
  */
 export function mapNetworkToPaymentNetwork(network) {
   const map = {
@@ -13,6 +17,13 @@ export function mapNetworkToPaymentNetwork(network) {
     'arbitrum': 'Arbitrum',
     'optimism': 'Optimism',
     'polygon': 'Polygon',
+    // CAIP-2 (x402 v2): the same set the db.js backfill normalizes
+    'eip155:8453': 'Base',
+    'eip155:84532': 'Base Sepolia',
+    'eip155:1': 'Ethereum',
+    'eip155:42161': 'Arbitrum',
+    'eip155:10': 'Optimism',
+    'eip155:137': 'Polygon',
   }
   return map[network] || network
 }

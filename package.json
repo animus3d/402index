@@ -19,7 +19,7 @@
     "dev": "nodemon src/server.js",
     "poll": "node scripts/poll.js",
     "healthcheck": "node scripts/healthcheck.js",
-    "test": "DB_PATH=:memory: HEALTH_CACHE_TTL_MS=0 ADMIN_SECRET=test-secret DIGEST_API_KEY=test-digest-key CLAIM_RATE_LIMIT=100 REGISTER_RATE_LIMIT=100 node --test test/*.test.js",
+    "test": "DB_PATH=:memory: HEALTH_CACHE_TTL_MS=0 HOMEPAGE_STATS_TTL_MS=0 ADMIN_SECRET=test-secret DIGEST_API_KEY=test-digest-key CLAIM_RATE_LIMIT=100 REGISTER_RATE_LIMIT=100 node --test test/*.test.js",
     "test:e2e": "npx playwright test",
     "backfill:embeddings": "node scripts/backfill-embeddings.mjs",
     "lint": "eslint ."
