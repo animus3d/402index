@@ -11,6 +11,7 @@ import pageRoutes from './routes/pages.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
+import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -18,6 +19,10 @@ const PORT = process.env.PORT || 3402
 if (process.env.NODE_ENV !== 'production') {
   console.warn('[server] WARNING: NODE_ENV is not "production" (current: %s)', process.env.NODE_ENV || 'undefined')
 }
+
+// Event-loop diagnostics (DIAG_ENABLED=1): request context for slow-SQL lines + slow-request timing.
+// First middleware so the timing covers the whole chain. Not registered at all when off.
+if (diagConfig.enabled) app.use(diagHttpMiddleware)
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -125,6 +130,7 @@ export { app }
 const isDirectRun = process.argv[1] === fileURLToPath(import.meta.url)
 if (isDirectRun) {
   installProcessGuards()
+  startDiagnostics()
   const server = app.listen(PORT, () => {
     console.log(`[server] 402index listening on port ${PORT}`)
     if (!process.env.DIGEST_API_KEY) {

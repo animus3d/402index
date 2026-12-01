@@ -8,6 +8,7 @@ import { ensureQueryLogDaily, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from '.
 import { ensureQuarantineSchema } from './services/visibility.js'
 import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
+import { instrumentDatabase, runJob } from './util/diag.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const DB_PATH = process.env.DB_PATH || join(__dirname, '..', 'data', '402index.db')
@@ -34,7 +35,8 @@ function openDatabase() {
   }
 }
 
-const db = openDatabase()
+// instrumentDatabase is a no-op unless DIAG_ENABLED=1 (src/util/diag.js).
+const db = instrumentDatabase(openDatabase())
 
 db.pragma('journal_mode = DELETE')
 db.pragma('foreign_keys = ON')
@@ -1046,8 +1048,8 @@ function pruneAll({ boot = false } = {}) {
   try { pruneSchedulerEvents(db) } catch (err) { console.warn(`[db] Scheduler events prune failed: ${err.message}`) }
 }
 
-pruneAll({ boot: true })
-setInterval(pruneAll, 60 * 60 * 1000).unref()
+runJob('db.prune-boot', () => pruneAll({ boot: true }))
+setInterval(() => runJob('db.prune', () => pruneAll()), 60 * 60 * 1000).unref()
 
 // Disk usage diagnostics
 try {
