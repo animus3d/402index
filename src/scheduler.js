@@ -9,7 +9,7 @@ import { pollMppscan } from './aggregators/mppscan.js'
 import { runHealthChecks } from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
-import db from './db.js'
+import db, { runPaymentBackfill } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
 
@@ -169,6 +169,14 @@ export function startScheduler() {
   // MPPscan: daily poll (unannounced API, avoid hammering)
   const mppscanInterval = parseInt(process.env.MPPSCAN_POLL_INTERVAL_MS) || 86400000
   setInterval(runMppscanPoll, mppscanInterval)
+
+  // Payment-field backfill (src/db.js): used to run before listen on every boot (350s on
+  // 2026-12-01). Now it runs after listen, in rowid chunks, and only until it has completed
+  // once for the current version (afterwards this is one sync_state lookup).
+  setTimeout(() => {
+    runJob('boot.payment-backfill', () => runPaymentBackfill())
+      .catch(err => console.warn(`[db] Payment backfill note: ${err.message}`))
+  }, 120_000).unref?.()
 
   // Delay health checks 30s to let polls finish first
   setTimeout(runHealthCheckGuarded, 30000)

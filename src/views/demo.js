@@ -10,22 +10,15 @@ function pct(part, total) {
   return Math.round((part / total) * 100) + '%'
 }
 
-export function demoPage({ stats, probeSample, featuredServices = [], meta = {} }) {
-  const s = stats
-  const probe = probeSample
+// Shown until the homepage stats cache has its first value (src/routes/pages.js).
+const STATS_LOADING = `      <div class="demo-stats-loading">
+        <p>Ecosystem stats are loading. Refresh in a minute to see live counts.</p>
+      </div>
+`
 
-  const content = `
-  <div class="container demo-page">
-    <div class="demo-header">
-      <h1>402 Index</h1>
-      <p class="demo-subtitle">The paid API directory for AI agents — indexed, verified, and searchable</p>
-    </div>
-
-    <!-- ─── Panel 1: Ecosystem Dashboard ──────────────────────────────── -->
-    <section class="demo-panel demo-ecosystem">
-      <h2>Ecosystem Overview</h2>
-
-      <div class="demo-stat-cards">
+/** The stat cards, protocol comparison and health bars. Markup unchanged from the inline version. */
+function ecosystemStats(s) {
+  return `      <div class="demo-stat-cards">
         <div class="demo-stat-card">
           <div class="demo-stat-number">${formatNumber(s.totalIndexed)}</div>
           <div class="demo-stat-label">Endpoints Indexed</div>
@@ -103,7 +96,25 @@ export function demoPage({ stats, probeSample, featuredServices = [], meta = {} 
         </div>
         <div class="demo-last-checked">Last checked: ${escapeHtml(s.lastHealthCheck || 'Never')}</div>
       </div>
-    </section>
+`
+}
+
+export function demoPage({ stats, probeSample, featuredServices = [], meta = {} }) {
+  const s = stats
+  const probe = probeSample
+
+  const content = `
+  <div class="container demo-page">
+    <div class="demo-header">
+      <h1>402 Index</h1>
+      <p class="demo-subtitle">The paid API directory for AI agents — indexed, verified, and searchable</p>
+    </div>
+
+    <!-- ─── Panel 1: Ecosystem Dashboard ──────────────────────────────── -->
+    <section class="demo-panel demo-ecosystem">
+      <h2>Ecosystem Overview</h2>
+
+${s ? ecosystemStats(s) : STATS_LOADING}    </section>
 
     <div class="demo-twin-panel">
     <!-- ─── Panel 2: Interactive MCP Search ───────────────────────────── -->
@@ -244,7 +255,7 @@ Content-Type: application/json
 
     <!-- ─── Full Directory Link ────────────────────────────────────────── -->
     <div style="text-align:center;padding:24px 0">
-      <a href="/directory" style="font-size:16px;font-weight:500">Browse full directory (${formatNumber(s.totalIndexed)} endpoints) &rarr;</a>
+      <a href="/directory" style="font-size:16px;font-weight:500">Browse full directory${s ? ` (${formatNumber(s.totalIndexed)} endpoints)` : ''} &rarr;</a>
     </div>
   </div>
 

@@ -222,39 +222,81 @@ try {
   console.warn(`[db] Category migration note: ${err.message}`)
 }
 
-// Migration: backfill payment_asset and payment_network based on source/protocol
-try {
-  const backfills = [
-    // Bazaar/x402 → USDC on Base
-    ["UPDATE services SET payment_asset = 'USDC' WHERE source = 'bazaar' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Base' WHERE source = 'bazaar' AND payment_network IS NULL"],
-    // Satring/L402 → BTC on Lightning
-    ["UPDATE services SET payment_asset = 'BTC' WHERE source = 'satring' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE source = 'satring' AND payment_network IS NULL"],
-    // L402Apps → BTC on Lightning
-    ["UPDATE services SET payment_asset = 'BTC' WHERE source LIKE '%l402apps%' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE source LIKE '%l402apps%' AND payment_network IS NULL"],
-    // Normalize old 'BTC/Lightning' → 'BTC' and 'lightning' → 'Lightning'
-    ["UPDATE services SET payment_asset = 'BTC' WHERE payment_asset = 'BTC/Lightning'"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE payment_network = 'lightning'"],
-    // Bazaar → normalize CAIP-2 network IDs to friendly names for display
-    ["UPDATE services SET payment_network = 'Base' WHERE payment_network = 'eip155:8453'"],
-    ["UPDATE services SET payment_network = 'Ethereum' WHERE payment_network = 'eip155:1'"],
-    ["UPDATE services SET payment_network = 'Arbitrum' WHERE payment_network = 'eip155:42161'"],
-    ["UPDATE services SET payment_network = 'Optimism' WHERE payment_network = 'eip155:10'"],
-    ["UPDATE services SET payment_network = 'Polygon' WHERE payment_network = 'eip155:137'"],
-    ["UPDATE services SET payment_network = 'Base Sepolia' WHERE payment_network = 'eip155:84532'"],
-  ]
-  let totalChanges = 0
-  for (const [sql] of backfills) {
-    const result = db.prepare(sql).run()
-    totalChanges += result.changes
+// Migration: backfill payment_asset and payment_network based on source/protocol.
+//
+// This used to run as 14 whole-table UPDATEs on every boot, before listen: 350s on the
+// production volume on 2026-12-01, and it reported "Backfilled ... for 195680 services" every
+// time. The rows were not new: Bazaar's x402 v2 items name the network in CAIP-2 form
+// ('eip155:8453'), mapNetworkToPaymentNetwork passed that through, every Bazaar poll wrote it
+// back, and every boot normalized it to 'Base' again. The mapping now handles CAIP-2 ids
+// (src/aggregators/bazaar-utils.js), so the backfill runs once per PAYMENT_BACKFILL_VERSION,
+// after listen, in rowid chunks (scheduler.js), and records completion in sync_state.
+export const PAYMENT_BACKFILL_VERSION = '2'
+const PAYMENT_BACKFILL_KEY = 'payment_backfill_version'
+
+const LIGHTNING_SOURCE = "(source = 'satring' OR source LIKE '%l402apps%')"
+const CAIP2_NETWORKS = {
+  'eip155:8453': 'Base',
+  'eip155:1': 'Ethereum',
+  'eip155:42161': 'Arbitrum',
+  'eip155:10': 'Optimism',
+  'eip155:137': 'Polygon',
+  'eip155:84532': 'Base Sepolia',
+}
+const caip2Cases = Object.entries(CAIP2_NETWORKS)
+  .map(([id, name]) => `WHEN payment_network = '${id}' THEN '${name}'`).join('\n      ')
+const caip2List = Object.keys(CAIP2_NETWORKS).map(id => `'${id}'`).join(', ')
+
+// Same effect as the old statement list, applied to one rowid range per statement:
+//   bazaar: NULL asset -> USDC, NULL network -> Base
+//   satring / l402apps: NULL asset -> BTC, NULL network -> Lightning
+//   'BTC/Lightning' -> BTC, 'lightning' -> Lightning, CAIP-2 network ids -> friendly names
+const PAYMENT_BACKFILL_SQL = `
+  UPDATE services NOT INDEXED SET
+    payment_asset = CASE
+      WHEN payment_asset IS NULL AND source = 'bazaar' THEN 'USDC'
+      WHEN payment_asset IS NULL AND ${LIGHTNING_SOURCE} THEN 'BTC'
+      WHEN payment_asset = 'BTC/Lightning' THEN 'BTC'
+      ELSE payment_asset END,
+    payment_network = CASE
+      WHEN payment_network IS NULL AND source = 'bazaar' THEN 'Base'
+      WHEN payment_network IS NULL AND ${LIGHTNING_SOURCE} THEN 'Lightning'
+      WHEN payment_network = 'lightning' THEN 'Lightning'
+      ${caip2Cases}
+      ELSE payment_network END
+  WHERE rowid > @from AND rowid <= @to AND (
+    ((payment_asset IS NULL OR payment_network IS NULL) AND (source = 'bazaar' OR ${LIGHTNING_SOURCE}))
+    OR payment_asset = 'BTC/Lightning'
+    OR payment_network = 'lightning'
+    OR payment_network IN (${caip2List})
+  )`
+
+/** True when this database has not yet completed the current payment backfill (a PK lookup). */
+export function paymentBackfillNeeded(database = db) {
+  const row = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(PAYMENT_BACKFILL_KEY)
+  return row?.value !== PAYMENT_BACKFILL_VERSION
+}
+
+/**
+ * Run the payment backfill in rowid ranges of chunkRows, giving the event loop a turn between
+ * ranges, then record completion. Skips immediately when already done for this version.
+ * @returns {Promise<{ skipped: boolean, changed: number }>}
+ */
+export async function runPaymentBackfill(database = db, { chunkRows = 5000, pause = () => new Promise(r => setImmediate(r)) } = {}) {
+  if (!paymentBackfillNeeded(database)) return { skipped: true, changed: 0 }
+  const update = database.prepare(PAYMENT_BACKFILL_SQL)
+  const { lo, hi } = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  let changed = 0
+  for (let from = (lo ?? 1) - 1; hi != null && from < hi; from += chunkRows) {
+    changed += update.run({ from, to: from + chunkRows }).changes
+    await pause()
   }
-  if (totalChanges > 0) {
-    console.log(`[db] Backfilled payment_asset/payment_network for ${totalChanges} services`)
-  }
-} catch (err) {
-  console.warn(`[db] Payment backfill note: ${err.message}`)
+  database.prepare(`
+    INSERT INTO sync_state (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+  `).run(PAYMENT_BACKFILL_KEY, PAYMENT_BACKFILL_VERSION)
+  console.log(`[db] Payment backfill v${PAYMENT_BACKFILL_VERSION} complete: normalized payment_asset/payment_network on ${changed} services`)
+  return { skipped: false, changed }
 }
 
 // Migration: add http_method for POST-gated L402 endpoints
