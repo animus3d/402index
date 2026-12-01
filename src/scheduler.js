@@ -40,42 +40,75 @@ export function refreshDerivedState({ featured = loadFeatured, classify = classi
   }
 }
 
+/**
+ * Coalesce derived-state refreshes. Each aggregator used to call refreshDerivedState()
+ * as soon as its poll finished, so a boot ran classification six times back to back and
+ * every hour ran it three times, each one a synchronous pass over the whole services
+ * table that blocked HTTP. Now a finished poll only asks for a refresh: one runs
+ * DERIVED_REFRESH_DELAY_MS later (so polls finishing together share it), and runs are
+ * at least DERIVED_REFRESH_MIN_INTERVAL_MS apart.
+ */
+const DERIVED_REFRESH_DELAY_MS = parseInt(process.env.DERIVED_REFRESH_DELAY_MS) || 30_000
+const DERIVED_REFRESH_MIN_INTERVAL_MS = parseInt(process.env.DERIVED_REFRESH_MIN_INTERVAL_MS) || 15 * 60_000
+let derivedRefreshTimer = null
+let lastDerivedRefreshAt = 0
+
+export function scheduleDerivedRefresh({ refresh = refreshDerivedState, now = Date.now,
+  delayMs = DERIVED_REFRESH_DELAY_MS, minIntervalMs = DERIVED_REFRESH_MIN_INTERVAL_MS } = {}) {
+  if (derivedRefreshTimer) return false // one already pending; this poll's changes ride along
+  const wait = Math.max(delayMs, lastDerivedRefreshAt + minIntervalMs - now())
+  derivedRefreshTimer = setTimeout(() => {
+    derivedRefreshTimer = null
+    lastDerivedRefreshAt = now()
+    refresh()
+  }, wait)
+  derivedRefreshTimer.unref?.()
+  return true
+}
+
+/** Test-only: forget pending and past refreshes. */
+export function resetDerivedRefresh() {
+  if (derivedRefreshTimer) clearTimeout(derivedRefreshTimer)
+  derivedRefreshTimer = null
+  lastDerivedRefreshAt = 0
+}
+
 function runPolls() {
   return Promise.all([
     pollBazaar().catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
     pollSatring().catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
   ])
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
   return pollL402Apps()
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
   return pollSponge()
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
 function runL402DirectoryPoll() {
   return pollL402Directory()
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
   return pollMPP()
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
   return pollMppscan()
-    .then(() => refreshDerivedState())
+    .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 
