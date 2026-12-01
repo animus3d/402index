@@ -3,6 +3,7 @@ import { fetchBtcUsdRate, getCachedBtcUsdRate } from '../services/btc-price.js'
 import { parseL402AppsHtml, normalizeApi } from './l402apps-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeInBatches } from '../util/batch-writes.js'
 
 const L402APPS_URL = 'https://www.l402apps.com'
 
@@ -61,13 +62,15 @@ export async function pollL402Apps() {
   let updatedCount = 0
   let errorCount = 0
 
-  for (const api of apis) {
+  // Chunks of WRITE_BATCH_SIZE rows per transaction (one commit each), yielding between chunks.
+  // Per-row errors are still caught and skipped; see src/util/batch-writes.js.
+  await writeInBatches(db, apis, (api) => {
     try {
       const normalized = normalizeApi(api, btcRate)
 
       // Skip .well-known discovery URLs — metadata documents, not L402 endpoints
       if (normalized.url.includes('/.well-known/')) {
-        continue
+        return
       }
 
       normalized.hostname = extractHostname(normalized.url)
@@ -84,7 +87,7 @@ export async function pollL402Apps() {
       errorCount++
       if (errorCount <= 5) console.error(`[l402apps] Error processing API ${api.name}:`, err.message)
     }
-  }
+  }, { label: 'l402apps' })
 
   const totalSynced = newCount + updatedCount
   console.log(`[l402apps] Synced ${totalSynced} services (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)

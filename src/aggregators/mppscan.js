@@ -3,6 +3,7 @@ import db from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeInBatches } from '../util/batch-writes.js'
 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
 
@@ -129,29 +130,35 @@ export async function pollMppscan() {
   let errorCount = 0
   const seenUrls = new Set()
 
+  // Chunks of WRITE_BATCH_SIZE endpoints per transaction, yielding between chunks, instead of
+  // one autocommit per endpoint. Per-endpoint errors are still caught and skipped; see
+  // src/util/batch-writes.js.
+  const pairs = []
   for (const server of servers) {
     const endpoints = server.endpoints || [{ method: 'GET', path: '', description: server.description }]
-    for (const ep of endpoints) {
-      try {
-        const record = normalizeMppscanEndpoint(server, ep)
-        if (!record) continue
-
-        seenUrls.add(record.url)
-        const existing = findExisting().get(record.url)
-        const row = upsertEndpoint().get(record)
-        if (existing) updatedCount++
-        else {
-          newCount++
-          if (row && row.registered_at === row.updated_at) {
-            setImmediate(() => generateEmbedding(row.id).catch(() => {}))
-          }
-        }
-      } catch (err) {
-        errorCount++
-        if (errorCount <= 5) console.error(`[mppscan] Error processing ${server.name}:`, err.message)
-      }
-    }
+    for (const ep of endpoints) pairs.push([server, ep])
   }
+
+  await writeInBatches(db, pairs, ([server, ep]) => {
+    try {
+      const record = normalizeMppscanEndpoint(server, ep)
+      if (!record) return
+
+      seenUrls.add(record.url)
+      const existing = findExisting().get(record.url)
+      const row = upsertEndpoint().get(record)
+      if (existing) updatedCount++
+      else {
+        newCount++
+        if (row && row.registered_at === row.updated_at) {
+          setImmediate(() => generateEmbedding(row.id).catch(() => {}))
+        }
+      }
+    } catch (err) {
+      errorCount++
+      if (errorCount <= 5) console.error(`[mppscan] Error processing ${server.name}:`, err.message)
+    }
+  }, { label: 'mppscan' })
 
   // Normalization-failure amplification guard: if most servers failed to normalize,
   // seenUrls will be much smaller than the API response, causing an overly broad sweep.

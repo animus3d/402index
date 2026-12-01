@@ -2,6 +2,7 @@ import db from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeInBatches } from '../util/batch-writes.js'
 
 const MPP_API = 'https://mpp.dev/api/services'
 
@@ -84,30 +85,35 @@ export async function pollMPP() {
   let errorCount = 0
   const seenUrls = new Set()
 
+  // Chunks of WRITE_BATCH_SIZE endpoints per transaction, yielding between chunks: the boot poll
+  // was 4,259 autocommits in one 169s event-loop block (2026-12-01). Per-endpoint errors are
+  // still caught and skipped; see src/util/batch-writes.js.
+  const pairs = []
   for (const svc of services) {
-    const endpoints = svc.endpoints || []
-    for (const ep of endpoints) {
-      try {
-        const record = normalizeMppEndpoint(svc, ep)
-        if (!record) continue // free endpoint
-
-        record.hostname = extractHostname(record.url)
-        seenUrls.add(record.url)
-        const existing = findExisting().get(record.url)
-        const row = upsertEndpoint().get(record)
-        if (existing) updatedCount++
-        else {
-          newCount++
-          if (row && row.registered_at === row.updated_at) {
-            setImmediate(() => generateEmbedding(row.id).catch(() => {}))
-          }
-        }
-      } catch (err) {
-        errorCount++
-        if (errorCount <= 5) console.error(`[mpp] Error processing ${svc.name} ${ep.path}:`, err.message)
-      }
-    }
+    for (const ep of svc.endpoints || []) pairs.push([svc, ep])
   }
+
+  await writeInBatches(db, pairs, ([svc, ep]) => {
+    try {
+      const record = normalizeMppEndpoint(svc, ep)
+      if (!record) return // free endpoint
+
+      record.hostname = extractHostname(record.url)
+      seenUrls.add(record.url)
+      const existing = findExisting().get(record.url)
+      const row = upsertEndpoint().get(record)
+      if (existing) updatedCount++
+      else {
+        newCount++
+        if (row && row.registered_at === row.updated_at) {
+          setImmediate(() => generateEmbedding(row.id).catch(() => {}))
+        }
+      }
+    } catch (err) {
+      errorCount++
+      if (errorCount <= 5) console.error(`[mpp] Error processing ${svc.name} ${ep.path}:`, err.message)
+    }
+  }, { label: 'mpp' })
 
   // Normalization-failure amplification guard: if most endpoints failed to normalize,
   // seenUrls will be much smaller than the API response, causing an overly broad sweep.

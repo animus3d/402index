@@ -3,6 +3,7 @@ import { normalizeItem } from './bazaar-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { completePass, currentPassId } from './bazaar-presence.js'
+import { writeChunk } from '../util/batch-writes.js'
 
 const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources'
 const PAGE_SIZE = 100
@@ -137,12 +138,15 @@ export async function pollBazaar() {
     let pageNormalizedCount = 0
     let pageErrorCount = 0
 
-    for (const item of items) {
+    // One transaction per page: ~100 upserts are one commit instead of ~100 fsyncs (11-15s
+    // event-loop blocks on 2026-12-01). Per-item errors are still caught and skipped inside
+    // the loop; see src/util/batch-writes.js.
+    writeChunk(db, items, (item) => {
       try {
         const normalized = normalizeItem(item)
 
         // Skip dupes within this poll
-        if (seen.has(normalized.url)) continue
+        if (seen.has(normalized.url)) return
         seen.add(normalized.url)
 
         normalized.hostname = extractHostname(normalized.url)
@@ -170,7 +174,7 @@ export async function pollBazaar() {
         const resourceHint = item?.resource || JSON.stringify(item)?.substring(0, 200) || 'unknown'
         console.error(`[bazaar] Error normalizing item (resource: ${resourceHint}):`, err.message)
       }
-    }
+    }, { label: 'bazaar' })
 
     // Bug B fix: per-page summary line with accurate page-level counts
     if (pageErrorCount > 0 || pageNormalizedCount > 0) {

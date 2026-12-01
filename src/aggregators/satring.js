@@ -3,6 +3,7 @@ import { fetchBtcUsdRate, getCachedBtcUsdRate } from '../services/btc-price.js'
 import { normalizeRawService } from './satring-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeChunk } from '../util/batch-writes.js'
 
 const SATRING_URL = 'https://satring.com/api/v1/services'
 
@@ -110,7 +111,9 @@ export async function pollSatring() {
     const services = data.services || []
     if (services.length === 0) break
 
-    for (const svc of services) {
+    // One transaction per page (one commit instead of one per row). Per-service errors are
+    // still caught and skipped; see src/util/batch-writes.js.
+    writeChunk(db, services, (svc) => {
       try {
         const rows = normalizeRawService(svc, getCachedBtcUsdRate())
 
@@ -150,7 +153,7 @@ export async function pollSatring() {
           console.error(`[satring] Error normalizing service:`, err.message)
         }
       }
-    }
+    }, { label: 'satring' })
 
     page++
 
