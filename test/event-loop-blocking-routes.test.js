@@ -51,12 +51,28 @@ describe('before the first background refresh', () => {
     }
   })
 
-  it('/stats, /opportunities and their APIs answer 503 with Retry-After', async () => {
-    for (const path of ['/stats', '/opportunities', '/api/v1/opportunities', '/api/v1/categories']) {
+  it('/stats and /opportunities serve a 200 loading page, not cached', async () => {
+    for (const path of ['/stats', '/opportunities']) {
       const r = await fetch(`${BASE}${path}`)
-      assert.equal(r.status, 503, path)
+      assert.equal(r.status, 200, path)
       assert.equal(r.headers.get('retry-after'), '30', path)
+      assert.equal(r.headers.get('cache-control'), 'no-store', path)
+      assert.match(await r.text(), /Stats are loading/, path)
     }
+  })
+
+  it('/api/v1/opportunities answers 503 with Retry-After', async () => {
+    const r = await fetch(`${BASE}/api/v1/opportunities`)
+    assert.equal(r.status, 503)
+    assert.equal(r.headers.get('retry-after'), '30')
+  })
+
+  it('/api/v1/categories answers 200 with an empty tree (the homepage fetches it on load)', async () => {
+    const r = await fetch(`${BASE}/api/v1/categories`)
+    assert.equal(r.status, 200)
+    assert.equal(r.headers.get('retry-after'), '30')
+    assert.equal(r.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await r.json(), { categories: {}, computing: true })
   })
 })
 

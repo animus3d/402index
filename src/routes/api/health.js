@@ -278,8 +278,11 @@ router.get('/categories', (req, res) => {
   try {
     const entry = categoriesCache.get()
     if (!entry) {
+      // 200, not 503: the homepage fetches this on every load, and a 503 is a browser
+      // console error ("Failed to load resource") for every visitor in the first seconds
+      // after boot. An empty tree just leaves the category filter unpopulated until then.
       res.set('Retry-After', '30').set('Cache-Control', 'no-store')
-      return res.status(503).json({ error: 'Categories are being computed, retry shortly' })
+      return res.json({ categories: {}, computing: true })
     }
     res.json({ categories: entry.value })
   } catch (err) {

@@ -304,9 +304,12 @@ export function getCachedOpportunities(protocol) {
   return opportunitiesCache.get()?.value?.[opportunitiesKey(protocol)] ?? null
 }
 
-/** Shown (503, Retry-After) by cached pages until their first background refresh lands. */
+/**
+ * Shown by cached pages until their first background refresh lands. 200, not 503: a 503
+ * document is a browser console error for every visitor in the first seconds after boot
+ * (and failed the e2e handler smoke tests). no-store keeps caches from holding it.
+ */
 function statsLoadingPage(res, title) {
-  res.status(503)
   res.set('Retry-After', '30')
   res.set('Cache-Control', 'no-store')
   res.send(layout(title, '<div class="container"><h1>' + title + '</h1><p>Stats are loading. Refresh in a minute.</p></div>'))
