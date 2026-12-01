@@ -11,6 +11,7 @@ import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
 import db from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
+import { runJob } from './util/diag.js'
 
 let healthCheckRunning = false
 let lastSnapshotDate = null
@@ -60,7 +61,7 @@ export function scheduleDerivedRefresh({ refresh = refreshDerivedState, now = Da
   derivedRefreshTimer = setTimeout(() => {
     derivedRefreshTimer = null
     lastDerivedRefreshAt = now()
-    refresh()
+    runJob('derived-refresh', refresh)
   }, wait)
   derivedRefreshTimer.unref?.()
   return true
@@ -75,39 +76,39 @@ export function resetDerivedRefresh() {
 
 function runPolls() {
   return Promise.all([
-    pollBazaar().catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
-    pollSatring().catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
+    runJob('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
+    runJob('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
   ])
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
-  return pollL402Apps()
+  return runJob('poll.l402apps', pollL402Apps)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
-  return pollSponge()
+  return runJob('poll.sponge', pollSponge)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
 function runL402DirectoryPoll() {
-  return pollL402Directory()
+  return runJob('poll.l402directory', pollL402Directory)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
-  return pollMPP()
+  return runJob('poll.mpp', pollMPP)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
-  return pollMppscan()
+  return runJob('poll.mppscan', pollMppscan)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
@@ -119,8 +120,8 @@ function runHealthCheckGuarded() {
     return
   }
   healthCheckRunning = true
-  runHealthChecks()
-    .then(() => runDailySnapshot())
+  runJob('health.sweep', runHealthChecks)
+    .then(() => runJob('daily-snapshot', runDailySnapshot))
     .catch(err => console.error('[scheduler] Health check failed:', err.message))
     .finally(() => { healthCheckRunning = false })
 }
@@ -139,8 +140,7 @@ function runDailySnapshot() {
 
 /** Call once after the HTTP server is listening. */
 export function startScheduler() {
-  loadListings()
-  loadFeatured()
+  runJob('boot.listings', () => { loadListings(); loadFeatured() })
   runPolls()
   runL402AppsPoll()
   runSpongePoll()
