@@ -625,6 +625,22 @@ try {
   // Column already exists
 }
 
+// Index for purgeSoftDeleted(): its "provider_deleted = 1 AND deleted_at < ?" lookup was a full
+// scan of services (287s before listen on the 2026-12-01 boot). Partial, so it holds only the
+// soft-deleted rows and costs nothing on writes to live rows. Building it reads the table once,
+// on the first boot after deploy. Created after the table-rebuild migrations above, which
+// would drop it.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_soft_deleted'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec('CREATE INDEX IF NOT EXISTS idx_services_soft_deleted ON services(deleted_at) WHERE provider_deleted = 1')
+    console.log(`[db] Created index idx_services_soft_deleted in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Soft-delete index note: ${err.message}`)
+}
+
 // Reclaim space after bulk deletions
 try {
   db.pragma('incremental_vacuum')
@@ -1080,7 +1096,8 @@ function pruneRegistrationAttempts() {
   }
 }
 
-function pruneAll({ boot = false } = {}) {
+/** Hourly from this module; once after listen from the scheduler (boot: true). */
+export function pruneAll({ boot = false } = {}) {
   pruneHealthChecks()
   // Not at boot: a deploy must never start deleting query_log rows before an operator has
   // taken a snapshot, and boot work delays the listener (the site 502s until it is up).
@@ -1090,7 +1107,7 @@ function pruneAll({ boot = false } = {}) {
   try { pruneSchedulerEvents(db) } catch (err) { console.warn(`[db] Scheduler events prune failed: ${err.message}`) }
 }
 
-runJob('db.prune-boot', () => pruneAll({ boot: true }))
+// The boot prune runs from startScheduler() after listen (src/scheduler.js), not at import.
 setInterval(() => runJob('db.prune', () => pruneAll()), 60 * 60 * 1000).unref()
 
 // Disk usage diagnostics

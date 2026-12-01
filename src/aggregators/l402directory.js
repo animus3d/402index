@@ -4,6 +4,7 @@ import { fetchBtcUsdRate, getCachedBtcUsdRate } from '../services/btc-price.js'
 import { normalizeServices } from './l402directory-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeInBatches } from '../util/batch-writes.js'
 
 const L402DIR_URL = 'https://l402.directory/api/services'
 
@@ -71,15 +72,17 @@ export async function pollL402Directory() {
   let updatedCount = 0
   let errorCount = 0
 
-  for (const ep of endpoints) {
+  // Chunks of WRITE_BATCH_SIZE rows per transaction (one commit each), yielding between chunks.
+  // Per-row errors are still caught and skipped; see src/util/batch-writes.js.
+  await writeInBatches(db, endpoints, (ep) => {
     try {
       // Skip blocked hosts
       try {
         const host = new URL(ep.url).hostname
-        if (BLOCKED_HOSTS.has(host)) continue
+        if (BLOCKED_HOSTS.has(host)) return
       } catch {
         // invalid URL — skip
-        continue
+        return
       }
 
       // Compute USD price from sats
@@ -107,7 +110,7 @@ export async function pollL402Directory() {
         console.error(`[l402directory] Error upserting:`, err.message)
       }
     }
-  }
+  }, { label: 'l402directory' })
 
   const totalSynced = newCount + updatedCount
   console.log(`[l402directory] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
